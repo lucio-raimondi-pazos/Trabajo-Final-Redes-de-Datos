@@ -7,13 +7,13 @@
 <style>
 :root{
   --bg:#e8eef0; --panel:#f8fbfc; --ink:#12202b; --muted:#5a6b76; --line:#cbd6db;
-  --temp:#d6336c; --hum:#0b7a8f; --ok:#2f9e5b; --err:#c92a2a; --demo:#b7791f;
+  --temp:#d6336c; --hum:#0b7a8f; --dist:#3d6b4f; --rtt:#3b5bdb; --ok:#2f9e5b; --err:#c92a2a; --demo:#b7791f;
   --font:"Bricolage Grotesque","Avenir Next","Segoe UI Variable","Segoe UI",system-ui,sans-serif;
 }
 @media (prefers-color-scheme:dark){
   :root:not([data-theme="light"]){
     --bg:#0e1920; --panel:#15242d; --ink:#e7eff3; --muted:#8fa3ae;
-    --line:#263a45; --temp:#ff6b9a; --hum:#4cc9e0; --ok:#5ad18a; --err:#ff7b7b; --demo:#e8b34f;
+    --line:#263a45; --temp:#ff6b9a; --hum:#4cc9e0; --dist:#8fceaa; --rtt:#9db0ff; --ok:#5ad18a; --err:#ff7b7b; --demo:#e8b34f;
   }
 }
 *{box-sizing:border-box;margin:0}
@@ -37,9 +37,9 @@ button.auto-on{background:var(--hum);color:#fff;border-color:transparent}
 button:disabled{opacity:.55;cursor:wait}
 button:focus-visible,input:focus-visible{outline:3px solid var(--hum);outline-offset:2px}
 .auto-wrap{display:flex;align-items:center;gap:6px}
-.auto-wrap input{width:3.2rem;font:inherit;padding:5px 8px;border-radius:999px;border:1px solid var(--line);
+.auto-wrap input{width:4.6rem;font:inherit;padding:5px 8px;border-radius:999px;border:1px solid var(--line);
   background:var(--bg);color:var(--ink);text-align:center}
-main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:clamp(16px,3vw,28px);flex:1;align-content:start}
+main{display:grid;grid-template-columns:1fr 1fr;gap:clamp(16px,3vw,28px);flex:1;align-content:start}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:28px;padding:clamp(20px,3vw,34px);
   display:flex;flex-direction:column;gap:22px;transition:opacity .3s}
 .panel.stale{opacity:.55}
@@ -58,6 +58,13 @@ main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1
 dl{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;border-top:1px solid var(--line);padding-top:16px}
 dt{color:var(--muted);font-size:.8rem} dd{font-size:1.15rem;font-weight:600;font-variant-numeric:tabular-nums}
 footer{color:var(--muted);font-size:.85rem}
+body.halted .panel:not(#p-rtt){filter:grayscale(.9);opacity:.38}
+#halt{border:2px solid var(--err);background:color-mix(in srgb,var(--err) 14%,var(--panel));
+  border-radius:28px;padding:clamp(20px,3vw,32px);display:flex;flex-direction:column;gap:10px;align-items:flex-start}
+#halt[hidden]{display:none}
+#halt p{max-width:62ch;color:var(--ink)}
+#halt .halt-kicker{font-size:.8rem;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:var(--err)}
+#halt .halt-word{font-size:clamp(4rem,14vw,7rem);font-weight:800;letter-spacing:.06em;line-height:.8;color:var(--err)}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
 </head>
@@ -73,32 +80,43 @@ footer{color:var(--muted);font-size:.85rem}
     <button id="refresh" type="button">Actualizar</button>
     <div class="auto-wrap">
       <button id="auto" type="button" class="ghost" aria-pressed="false">Auto</button>
-      <input id="every" type="number" min="1" max="3600" step="1" value="5" title="Segundos entre consultas" aria-label="Segundos">
-      <span class="sub">s</span>
+      <input id="every" type="number" min="50" max="3600000" step="10" value="500" title="Milisegundos entre consultas" aria-label="Milisegundos">
+      <span class="sub">ms</span>
     </div>
   </div>
 </header>
 
+<section id="halt" hidden>
+  <p class="halt-kicker" id="halt-kicker">Capa 7 · aplicación</p>
+  <p class="halt-word">HALT</p>
+  <p id="halt-why">Timeout de aplicación.</p>
+  <button id="halt-retry" type="button">Reintentar</button>
+</section>
 <main id="panels"></main>
-<footer id="stamp">Pulsá Actualizar (a demanda) o activá Auto cada N segundos.</footer>
+<footer id="stamp">Pulsá Actualizar (a demanda) o activá Auto cada N milisegundos.</footer>
 
 <script>
 const SENSORS = [
   {id:'t', label:'Temperatura', unit:'°C', keys:['temperatura','temperature','temp','t'], min:-10, max:50,  dec:1, color:'var(--temp)'},
-  {id:'h', label:'Humedad',     unit:'%',  keys:['humedad','humidity','hum','h'],        min:0,   max:100, dec:0, color:'var(--hum)'}
+  {id:'h', label:'Humedad',     unit:'%',  keys:['humedad','humidity','hum','h'],        min:0,   max:100, dec:0, color:'var(--hum)'},
+  {id:'d', label:'Distancia',   unit:'cm', keys:['distancia','distance','dist','d'],     min:0,   max:400, dec:1, color:'var(--dist)'}
 ];
 const DATOS_URL = '/datos';
 const MAX_POINTS = 90, TIMEOUT_MS = 4000;
 
 const $ = s => document.querySelector(s);
-let cfg = {demo:false, auto:false, every:5};
+const MIN_MS = 50, MAX_MS = 3600000;
+let cfg = {demo:false, auto:false, every:500};
 try {
   const saved = JSON.parse(localStorage.getItem('esp32cfg')||'{}');
   if(typeof saved.demo === 'boolean') cfg.demo = saved.demo;
   if(typeof saved.auto === 'boolean') cfg.auto = saved.auto;
-  if(saved.every > 0) cfg.every = saved.every;
+  if(saved.everyUnit === 'ms' && saved.every > 0) cfg.every = saved.every;
+  else if(saved.every > 0) cfg.every = saved.every * 1000;
 } catch(e){}
 const hist = Object.fromEntries(SENSORS.map(s=>[s.id,[]]));
+const rttHist = [];
+let pedidoGen = 0;
 let timer = null;
 let fetching = false;
 
@@ -118,12 +136,34 @@ $('#panels').innerHTML = SENSORS.map(s=>`
       <div><dt>Promedio</dt><dd data-k="avg">--</dd></div>
       <div><dt>Máxima</dt><dd data-k="max">--</dd></div>
     </dl>
-  </article>`).join('');
+  </article>`).join('') + `
+  <article class="panel stale" id="p-rtt" style="--c:var(--rtt)">
+    <h2>Tiempo de respuesta</h2>
+    <div class="value"><span class="num">--</span><span class="unit">ms</span></div>
+    <div>
+      <div class="track"><i></i></div>
+      <div class="scale"><span>0 ms</span><span data-k="top">--</span></div>
+    </div>
+    <svg class="spark" viewBox="0 0 200 64" preserveAspectRatio="none" aria-label="Tiempo de cada GET /datos">
+      <path class="area"/><path class="line"/>
+    </svg>
+    <dl>
+      <div><dt>Mínimo</dt><dd data-k="min">--</dd></div>
+      <div><dt>Promedio</dt><dd data-k="avg">--</dd></div>
+      <div><dt>Máximo</dt><dd data-k="max">--</dd></div>
+    </dl>
+  </article>`;
 
 const fmt = (v,d) => v.toLocaleString('es-AR',{minimumFractionDigits:d,maximumFractionDigits:d});
 
+function clampEvery(v){
+  v = Math.round(+v);
+  if(!isFinite(v) || v <= 0) v = 500;
+  return Math.min(MAX_MS, Math.max(MIN_MS, v));
+}
+
 function saveCfg(){
-  try{ localStorage.setItem('esp32cfg', JSON.stringify(cfg)); }catch(e){}
+  try{ localStorage.setItem('esp32cfg', JSON.stringify({...cfg, everyUnit:'ms'})); }catch(e){}
 }
 
 function render(s, v){
@@ -143,6 +183,25 @@ function render(s, v){
   p.querySelector('.area').setAttribute('d', pts.length>1 ? d+`L200 64L0 64Z` : '');
 }
 
+function renderRtt(ms){
+  const v = Math.max(0, ms);
+  rttHist.push(v); if(rttHist.length>MAX_POINTS) rttHist.shift();
+  const p = $('#p-rtt'); p.classList.remove('stale');
+  p.querySelector('.num').textContent = fmt(v, 0);
+  const lo=Math.min(...rttHist), hi=Math.max(...rttHist), avg=rttHist.reduce((a,b)=>a+b,0)/rttHist.length;
+  const top = Math.max(hi * 1.25, hi + 20, 1);
+  p.querySelector('.track i').style.left = Math.min(100, v / top * 100)+'%';
+  p.querySelector('[data-k=top]').textContent = fmt(top, 0)+' ms';
+  p.querySelector('[data-k=min]').textContent = fmt(lo, 0);
+  p.querySelector('[data-k=avg]').textContent = fmt(avg, 0);
+  p.querySelector('[data-k=max]').textContent = fmt(hi, 0);
+  const n=Math.max(rttHist.length-1,1);
+  const pts = rttHist.map((y,i)=>[i/n*200, 58-(Math.min(y, top)/top)*52]);
+  const d = pts.map((q,i)=>(i?'L':'M')+q[0].toFixed(1)+' '+q[1].toFixed(1)).join('');
+  p.querySelector('.line').setAttribute('d', d);
+  p.querySelector('.area').setAttribute('d', pts.length>1 ? d+'L200 64L0 64Z' : '');
+}
+
 function pick(obj, keys){
   for(const k of keys){ if(k in obj && isFinite(parseFloat(obj[k]))) return parseFloat(obj[k]); }
   return null;
@@ -156,15 +215,53 @@ function setStatus(kind, text){
 async function getData(){
   if(cfg.demo){
     const t = Date.now();
+    await new Promise(r => setTimeout(r, 40 + Math.random()*90));
     return {temperatura: 24 + 4*Math.sin(t/25000) + Math.random()*.4,
-            humedad: 55 + 12*Math.cos(t/32000) + Math.random()*.8};
+            humedad: 55 + 12*Math.cos(t/32000) + Math.random()*.8,
+            distancia: 80 + 40*Math.sin(t/18000) + Math.random()*2};
   }
-  const ctl = new AbortController(), to = setTimeout(()=>ctl.abort(), TIMEOUT_MS);
-  try{
-    const r = await fetch(DATOS_URL, {signal:ctl.signal, cache:'no-store'});
+  const url = DATOS_URL + '?t=' + Date.now();
+  const gen = ++pedidoGen;
+  let timer;
+  const pedido = fetch(url, {cache:'no-store'}).then(r => {
     if(!r.ok) throw new Error('HTTP '+r.status);
-    return await r.json();
-  } finally { clearTimeout(to); }
+    return r.json();
+  });
+  // Si el nodo se apaga, el navegador rechaza el fetch con TypeError cuando
+  // el TCP termina de fallar. Puede ser después del corte de 4 s: se corrige el cartel.
+  pedido.catch(e => {
+    if(gen !== pedidoGen || !(e instanceof TypeError)) return;
+    if(!document.body.classList.contains('halted')) return;
+    entrarHalt('Capa 4 · transporte',
+      'La conexión TCP falló. El nodo no está en la red (apagado o inalcanzable) y el GET no tiene transporte.');
+  });
+  const limite = new Promise((_, rej) => {
+    timer = setTimeout(() => rej(Object.assign(new Error('timeout'), {name:'AppTimeout'})), TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([pedido, limite]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function falloDeConexion(e){
+  return e instanceof TypeError;
+}
+
+function entrarHalt(capa, motivo){
+  if(cfg.auto) stopAuto();
+  document.body.classList.add('halted');
+  $('#halt').hidden = false;
+  $('#halt-kicker').textContent = capa;
+  $('#halt-why').textContent = motivo;
+  setStatus('err', capa.startsWith('Capa 4') ? 'Capa 4' : 'Capa 7');
+  $('#stamp').textContent = 'Muestreo detenido. Se conserva la última muestra.';
+}
+
+function salirHalt(){
+  document.body.classList.remove('halted');
+  $('#halt').hidden = true;
 }
 
 function stopAuto(){
@@ -180,8 +277,7 @@ function stopAuto(){
 function scheduleNext(){
   clearTimeout(timer);
   if(!cfg.auto) return;
-  const ms = Math.max(1, cfg.every) * 1000;
-  timer = setTimeout(() => actualizar(true), ms);
+  timer = setTimeout(() => actualizar(true), cfg.every);
 }
 
 async function actualizar(fromAuto){
@@ -189,19 +285,41 @@ async function actualizar(fromAuto){
   fetching = true;
   if(!fromAuto) $('#refresh').disabled = true;
   setStatus(cfg.demo ? 'demo' : 'idle', 'Consultando…');
+  const t0 = performance.now();
   try{
     const data = await getData();
+    renderRtt(performance.now() - t0);
     let got = 0;
-    SENSORS.forEach(s=>{ const v = pick(data,s.keys); if(v!==null){ render(s,v); got++; } });
+    SENSORS.forEach(s=>{
+      const v = pick(data,s.keys);
+      if(v!==null){ render(s,v); got++; }
+      else $('#p-'+s.id).classList.add('stale');
+    });
     if(!got) throw new Error('JSON sin los campos esperados');
-    setStatus(cfg.demo?'demo':'ok', cfg.demo?'Modo demo':'Datos en vivo');
-    const modo = fromAuto || cfg.auto ? ('auto '+cfg.every+'s') : 'a demanda';
-    $('#stamp').textContent = 'Actualizado '+new Date().toLocaleTimeString('es-AR')+' ('+modo+')';
+    salirHalt();
+    const parcial = got < SENSORS.length;
+    setStatus(cfg.demo?'demo':'ok', cfg.demo?'Modo demo':(parcial?'Lectura parcial':'Datos en vivo'));
+    const modo = fromAuto || cfg.auto ? ('auto '+cfg.every+' ms') : 'a demanda';
+    const extra = parcial ? ', lectura parcial' : '';
+    $('#stamp').textContent = 'Actualizado '+new Date().toLocaleTimeString('es-AR')+' ('+modo+extra+')';
   }catch(e){
-    document.querySelectorAll('.panel').forEach(p=>p.classList.add('stale'));
-    setStatus('err','Sin respuesta del ESP32');
-    $('#stamp').textContent = 'No se pudo leer /datos. Revisá la red y el nodo.';
-    if(cfg.auto) stopAuto();
+    renderRtt(performance.now() - t0);
+    document.querySelectorAll('.panel:not(#p-rtt)').forEach(p=>p.classList.add('stale'));
+    const sinHttp = e.name === 'AppTimeout' || falloDeConexion(e);
+    if(sinHttp){
+      if(falloDeConexion(e)){
+        entrarHalt('Capa 4 · transporte',
+          'La conexión TCP falló. El nodo no está en la red (apagado o inalcanzable) y el GET no tiene transporte.');
+      }else{
+        entrarHalt('Capa 7 · aplicación',
+          'Timeout de aplicación: GET /datos no respondió en '+TIMEOUT_MS+' ms. La espera se cortó en el monitor.');
+      }
+    }else{
+      salirHalt();
+      setStatus('err','Sin respuesta del ESP32');
+      $('#stamp').textContent = 'No se pudo leer /datos. Revisá la red y el nodo.';
+      if(cfg.auto) stopAuto();
+    }
   } finally {
     fetching = false;
     $('#refresh').disabled = false;
@@ -210,6 +328,7 @@ async function actualizar(fromAuto){
 }
 
 function syncUi(){
+  cfg.every = clampEvery(cfg.every);
   $('#every').value = cfg.every;
   $('#mock').classList.toggle('on', cfg.demo);
   $('#mock').setAttribute('aria-pressed', cfg.demo ? 'true' : 'false');
@@ -234,6 +353,7 @@ $('#mock').onclick = ()=>{
 };
 
 $('#refresh').onclick = () => actualizar(false);
+$('#halt-retry').onclick = () => actualizar(false);
 
 $('#auto').onclick = ()=>{
   if(cfg.auto){
@@ -241,7 +361,7 @@ $('#auto').onclick = ()=>{
     syncUi();
     return;
   }
-  cfg.every = Math.max(1, +$('#every').value || 5);
+  cfg.every = clampEvery($('#every').value);
   cfg.auto = true;
   saveCfg();
   syncUi();
@@ -249,7 +369,7 @@ $('#auto').onclick = ()=>{
 };
 
 $('#every').onchange = ()=>{
-  cfg.every = Math.max(1, +$('#every').value || 5);
+  cfg.every = clampEvery($('#every').value);
   $('#every').value = cfg.every;
   saveCfg();
   if(cfg.auto) scheduleNext();

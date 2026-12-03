@@ -11,7 +11,14 @@ WebServer server(HTTP_PORT);
 
 float ultimaTemperatura = NAN;
 float ultimaHumedad = NAN;
+float ultimaDistancia = NAN;
 bool lecturaValida = false;
+
+// Sin eco el pin queda en alto ~38 ms; 30 ms alcanza para ~5 m. Más de 400 cm se descarta.
+static const unsigned long ECHO_TIMEOUT_US = 30000;
+static const float DIST_MAX_CM = 400.0f;
+// El TRIG se acopla al ECHO durante ~10-20 µs (0,2-0,3 cm) aunque el objeto esté lejos.
+static const unsigned long ECHO_SPIKE_US = 80;
 
 static void conectarWiFi() {
   WiFi.mode(WIFI_STA);
@@ -53,6 +60,97 @@ static bool leerDht() {
   return true;
 }
 
+static bool esperarNivel(int nivel, unsigned long t0) {
+  while (digitalRead(ECHO_PIN) != nivel) {
+    if ((micros() - t0) > ECHO_TIMEOUT_US) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool leerDistancia() {
+  // El primer alto después del TRIG suele ser el acople del disparo (~15 µs),
+  // siempre 0,2-0,3 cm. Se descarta y se espera el pulso siguiente, el eco.
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+
+  unsigned long t0 = micros();
+  unsigned long picoUs = 0;
+
+  while (true) {
+    if (!esperarNivel(HIGH, t0)) {
+      if (picoUs > 0) {
+        Serial.printf(
+            "HC-SR04 solo vio el pico del disparo (%lu us). Sin eco: VCC a 5V y ECHO a GPIO%d con divisor (1k en serie, 2k a GND).\n",
+            picoUs, ECHO_PIN);
+      } else {
+        Serial.println("Error leyendo HC-SR04 (timeout)");
+      }
+      return false;
+    }
+
+    unsigned long rise = micros();
+    if (!esperarNivel(LOW, t0)) {
+      Serial.println("Error leyendo HC-SR04 (timeout)");
+      return false;
+    }
+
+    unsigned long us = micros() - rise;
+    if (us < ECHO_SPIKE_US) {
+      picoUs = us;
+      continue;
+    }
+
+    float cm = us * 0.0343f / 2.0f;
+    if (cm > DIST_MAX_CM) {
+      Serial.printf("HC-SR04 fuera de rango: %.1f cm\n", cm);
+      return false;
+    }
+
+    ultimaDistancia = cm;
+    lecturaValida = true;
+    Serial.printf("HC-SR04 -> %.1f cm\n", cm);
+    return true;
+  }
+}
+
+static void escribirNumeroONull(char *dst, size_t n, bool ok, float valor) {
+  if (ok) {
+    snprintf(dst, n, "%.1f", valor);
+  } else {
+    snprintf(dst, n, "null");
+  }
+}
+
+static const char *nombreMetodo(HTTPMethod method) {
+  if (method == HTTP_ANY) {
+    return "ANY";
+  }
+  return http_method_str(method);
+}
+
+static bool loguearPedido(WebServer &srv, Middleware::Callback next) {
+  const uint32_t t0 = millis();
+  const bool procesado = next();
+  const uint32_t ms = millis() - t0;
+
+  const String cliente = srv.client().remoteIP().toString();
+  const int code = srv.responseCode();
+  const String razon = WebServer::responseCodeToString(code);
+  const bool tieneLargo = srv.hasResponseHeader("Content-Length");
+  const String largo = tieneLargo ? srv.responseHeader("Content-Length") : String("?");
+
+  Serial.printf("HTTP %s:%u %s %s %s -> %d %s, %lu ms, %s B\n",
+                cliente.c_str(), srv.client().remotePort(), nombreMetodo(srv.method()),
+                srv.uri().c_str(), srv.version().c_str(), code, razon.c_str(),
+                static_cast<unsigned long>(ms), largo.c_str());
+  return procesado;
+}
+
 static void agregarCors() {
   server.sendHeader("Access-Control-Allow-Origin", "*");
   server.sendHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
@@ -61,16 +159,22 @@ static void agregarCors() {
 
 static void handleDatos() {
   agregarCors();
-  if (!leerDht()) {
+  bool okDht = leerDht();
+  bool okDist = leerDistancia();
+
+  if (!okDht && !okDist) {
     server.send(503, "application/json",
-                "{\"error\":\"lectura_dht_fallida\",\"temperatura\":null,\"humedad\":null}");
+                "{\"error\":\"lectura_sensores_fallida\",\"temperatura\":null,\"humedad\":null,\"distancia\":null}");
     return;
   }
 
-  char body[96];
+  char tStr[16], hStr[16], dStr[16], body[160];
+  escribirNumeroONull(tStr, sizeof(tStr), okDht, ultimaTemperatura);
+  escribirNumeroONull(hStr, sizeof(hStr), okDht, ultimaHumedad);
+  escribirNumeroONull(dStr, sizeof(dStr), okDist, ultimaDistancia);
   snprintf(body, sizeof(body),
-           "{\"temperatura\":%.1f,\"humedad\":%.1f}",
-           ultimaTemperatura, ultimaHumedad);
+           "{\"temperatura\":%s,\"humedad\":%s,\"distancia\":%s}",
+           tStr, hStr, dStr);
   server.send(200, "application/json", body);
 }
 
@@ -109,6 +213,8 @@ static void handleNotFound() {
 }
 
 static void configurarRutas() {
+  server.addMiddleware(loguearPedido);
+
   server.on("/datos", HTTP_GET, handleDatos);
   server.on("/datos", HTTP_OPTIONS, []() {
     agregarCors();
@@ -128,9 +234,12 @@ void setup() {
   Serial.begin(115200);
   delay(200);
   Serial.println();
-  Serial.println("ESP32 + DHT11 — variante A");
+  Serial.println("ESP32 + DHT11 + HC-SR04 — variante A");
 
   dht.begin();
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  digitalWrite(TRIG_PIN, LOW);
 
   if (!LittleFS.begin(true)) {
     Serial.println("Error montando LittleFS");
